@@ -2,13 +2,12 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from typing import Dict, List, Optional, Union, cast
-from pathlib import Path
+
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch import Tensor
 
-from dino_attention import MLPClassifierHead, build_backbone, resolve_model_name
+from models.dino import MLPClassifierHead, build_backbone, resolve_model_name
 
 class ClassAttention(nn.Module):
     """
@@ -293,6 +292,8 @@ class DinoCaiTAttributeClassifier(nn.Module):
         hidden_dims: Optional[List[int]] = None,
         classifier_dropout: float = 0.2,
         freeze_backbone: bool = True,
+        cls_mode: str = "dino",
+        use_register_tokens: bool = False,
     ) -> None:
         super().__init__()
 
@@ -302,7 +303,17 @@ class DinoCaiTAttributeClassifier(nn.Module):
         self.num_classes = num_classes
         self.num_encoder_layers = num_encoder_layers
         self.freeze_backbone = freeze_backbone
-
+        self.cls_mode = cls_mode
+        self.use_register_tokens = use_register_tokens
+        
+        if self.cls_mode not in [
+            "dino",
+            "cait",
+        ]:
+            raise ValueError(
+                "cls_mode must be one of "
+                "['dino', 'cait']"
+            )
         self.backbone = build_backbone(model_name)
 
         if not hasattr(self.backbone.config, "hidden_size"):
@@ -313,7 +324,17 @@ class DinoCaiTAttributeClassifier(nn.Module):
         self.feature_dim = int(
             self.backbone.config.hidden_size
         )
+        if self.cls_mode == "cait":
+            self.task_cls = nn.Parameter(
+                torch.zeros(1, 1, self.feature_dim)
+            )
 
+            nn.init.trunc_normal_(
+                self.task_cls,
+                std=0.02,
+            )
+        else:
+            self.task_cls = None
         self.num_register_tokens = int(
             getattr(
                 self.backbone.config,
@@ -412,16 +433,6 @@ class DinoCaiTAttributeClassifier(nn.Module):
         self,
         pixel_values: Tensor,
     ) -> Tensor:
-        """
-        返回:
-            visual_tokens:
-                [batch_size, 1 + num_patches, feature_dim]
-
-        第一个 token 是 DINO CLS token，
-        后面是真正的 patch tokens。
-        如果模型存在 register tokens，则跳过 register tokens。
-        """
-
         context = (
             torch.no_grad()
             if self.freeze_backbone
@@ -438,6 +449,12 @@ class DinoCaiTAttributeClassifier(nn.Module):
             outputs.last_hidden_state,
         )
 
+        if (
+            self.use_register_tokens
+            or self.num_register_tokens == 0
+        ):
+            return last_hidden_state
+
         cls_token = last_hidden_state[:, :1]
 
         patch_start_index = 1 + self.num_register_tokens
@@ -451,15 +468,13 @@ class DinoCaiTAttributeClassifier(nn.Module):
                 f"num_register_tokens: {self.num_register_tokens}"
             )
 
-        visual_tokens = torch.cat(
+        return torch.cat(
             [
                 cls_token,
                 patch_tokens,
             ],
             dim=1,
         )
-
-        return visual_tokens
 
     def extract_features(
         self,
@@ -469,11 +484,27 @@ class DinoCaiTAttributeClassifier(nn.Module):
         返回经过 Class-Attention 更新后的 CLS 特征:
 
             [batch_size, feature_dim]
+
+        cls_mode="dino":
+            [DINO_CLS, patch_1, patch_2, ...]
+
+        cls_mode="cait":
+            [task_CLS, DINO_CLS, patch_1, patch_2, ...]
         """
 
-        tokens = self.extract_dino_tokens(
-            pixel_values
-        )
+        tokens = self.extract_dino_tokens(pixel_values)
+
+        if self.cls_mode == "cait":
+            if self.task_cls is None:
+                raise RuntimeError(
+                    "task_cls is None when cls_mode='cait'"
+                )
+
+            batch_size = tokens.size(0)
+
+            task_cls = self.task_cls.expand(batch_size, -1, -1)
+
+            tokens = torch.cat([task_cls, tokens], dim=1)
 
         for block in self.class_attention_blocks:
             tokens = block(tokens)
@@ -551,6 +582,7 @@ def build_model(
     hidden_dims: Optional[List[int]] = None,
     classifier_dropout: float = 0.2,
     freeze_backbone: bool = True,
+    cls_mode: str = "dino",
 ) -> DinoCaiTAttributeClassifier:
     return DinoCaiTAttributeClassifier(
         model_name=model_name,
@@ -564,6 +596,7 @@ def build_model(
         hidden_dims=hidden_dims,
         classifier_dropout=classifier_dropout,
         freeze_backbone=freeze_backbone,
+        cls_mode=cls_mode,
     )
 
 
@@ -580,6 +613,7 @@ if __name__ == "__main__":
         hidden_dims=[512],
         classifier_dropout=0.2,
         freeze_backbone=True,
+        cls_mode="dino",
     )
 
     print(model)
@@ -591,3 +625,4 @@ if __name__ == "__main__":
     print(f"encoder_ffn_dim: {model.encoder_ffn_dim}")
     print(f"num_register_tokens: {model.num_register_tokens}")
     print(f"freeze_backbone: {model.freeze_backbone}")
+    print(f"cls_mode: {model.cls_mode}")

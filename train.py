@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 import argparse
 import json
 from pathlib import Path
@@ -18,12 +16,11 @@ from sklearn.metrics import (
 from tqdm import tqdm
 
 from dataset import build_dataloaders
-from models.dino_attention import build_model as build_attention_model
-from models.dino_simple import (
-    build_image_processor,
-    build_model as build_simple_model,
-    resolve_model_name,
-)
+from models.attention import build_model as build_attention_model
+from models.cait import build_model as build_cait_model
+from models.mlp import build_model as build_simple_model
+from models.dino import build_image_processor, resolve_model_name
+
 
 
 CATEGORY_NAME = "pipe_elbow"
@@ -35,6 +32,31 @@ DEFAULT_OUTPUT_DIR = (
     / CATEGORY_NAME
     / ATTRIBUTE_NAME
 )
+
+CONFIG_DIR = Path("configs")
+MODEL_CONFIG_PATHS = {
+    "simple": CONFIG_DIR / "simple.json",
+    "attention": CONFIG_DIR / "attention.json",
+    "cait": CONFIG_DIR / "cait.json",
+}
+
+
+def load_config_defaults(config_path: Path) -> Dict[str, Any]:
+    if not config_path.exists():
+        raise FileNotFoundError(
+            f"Training config not found: {config_path}"
+        )
+
+    with config_path.open("r", encoding="utf-8") as f:
+        config = json.load(f)
+
+    if not isinstance(config, dict):
+        raise ValueError(
+            f"Training config must be a JSON object: {config_path}"
+        )
+
+    return config
+
 
 def set_seed(seed: int) -> None:
     np.random.seed(seed)
@@ -71,30 +93,6 @@ def move_batch_to_device(
         "pixel_values": batch["pixel_values"].to(device),
         "labels": batch["labels"].to(device),
     }
-
-
-def is_best_metric_improved(
-    current_metrics: Dict[str, float],
-    best_f1: float,
-    best_loss: float,
-) -> bool:
-    current_f1 = current_metrics["f1_macro"]
-    current_loss = current_metrics["loss"]
-
-    if current_f1 > best_f1:
-        return True
-
-    if current_loss < best_loss:
-        return True
-
-    return False
-
-
-def is_best_f1_improved(
-    current_metrics: Dict[str, float],
-    best_f1: float,
-) -> bool:
-    return current_metrics["f1_macro"] > best_f1
 
 
 def compute_metrics(
@@ -459,6 +457,42 @@ def build_selected_model(
 
         return model
 
+    if args.model_type == "cait":
+        num_attention_heads = (
+            args.num_attention_heads
+            if args.num_attention_heads > 0
+            else None
+        )
+
+        encoder_ffn_dim = (
+            args.encoder_ffn_dim
+            if args.encoder_ffn_dim > 0
+            else None
+        )
+
+        layer_scale_init_value = (
+            args.layer_scale_init_value
+            if args.layer_scale_init_value >= 0
+            else None
+        )
+
+        model = build_cait_model(
+            model_name=model_name,
+            num_classes=num_classes,
+            num_encoder_layers=args.num_encoder_layers,
+            num_attention_heads=num_attention_heads,
+            encoder_ffn_dim=encoder_ffn_dim,
+            encoder_dropout=args.encoder_dropout,
+            attention_dropout=args.attention_dropout,
+            layer_scale_init_value=layer_scale_init_value,
+            hidden_dims=hidden_dims,
+            classifier_dropout=args.dropout,
+            freeze_backbone=freeze_backbone,
+            cls_mode=args.cls_mode,
+        )
+
+        return model
+
     raise ValueError(
         f"Unsupported model_type: "
         f"{args.model_type}"
@@ -466,76 +500,115 @@ def build_selected_model(
 
 
 def parse_args() -> argparse.Namespace:
+    config_parser = argparse.ArgumentParser(
+        add_help=False,
+    )
+    config_parser.add_argument(
+        "--config",
+        type=str,
+        default=None,
+    )
+    config_parser.add_argument(
+        "--model_type",
+        type=str,
+        default=None,
+        choices=[
+            "simple",
+            "attention",
+            "cait",
+        ],
+    )
+
+    config_args, _ = config_parser.parse_known_args()
+    selected_model_type = config_args.model_type or "simple"
+    config_path = (
+        Path(config_args.config)
+        if config_args.config
+        else MODEL_CONFIG_PATHS[selected_model_type]
+    )
+    config_defaults = load_config_defaults(config_path)
+
+    def default(name: str, fallback: Any) -> Any:
+        return config_defaults.get(name, fallback)
+
     parser = argparse.ArgumentParser()
 
     parser.add_argument(
+        "--config",
+        type=str,
+        default=str(config_path),
+        help="Path to a JSON training config.",
+    )
+    parser.add_argument(
         "--category_name",
         type=str,
-        default=CATEGORY_NAME,
+        default=default("category_name", CATEGORY_NAME),
     )
     parser.add_argument(
         "--attribute_name",
         type=str,
-        default=ATTRIBUTE_NAME,
+        default=default("attribute_name", ATTRIBUTE_NAME),
     )
 
     parser.add_argument(
         "--model_type",
         type=str,
-        default="simple",
+        default=default("model_type", selected_model_type),
         choices=[
             "simple",
             "attention",
+            "cait",
         ],
         help=(
-            "simple: models/dino_simple.py; "
-            "attention: models/dino_attention.py"
+            "simple: models/mlp.py; "
+            "attention: models/attention.py; "
+            "cait: models/cait.py"
         ),
     )
 
     parser.add_argument(
         "--model_name",
         type=str,
-        default="dinov3_vits16",
+        default=default("model_name", "dinov3_vits16"),
     )
 
     parser.add_argument(
         "--output_dir",
         type=str,
-        default=str(DEFAULT_OUTPUT_DIR),
+        default=default("output_dir", str(DEFAULT_OUTPUT_DIR)),
     )
 
     parser.add_argument(
         "--epochs",
         type=int,
-        default=20,
+        default=default("epochs", 20),
     )
     parser.add_argument(
         "--batch_size",
         type=int,
-        default=16,
+        default=default("batch_size", 16),
     )
     parser.add_argument(
         "--num_workers",
         type=int,
-        default=0,
+        default=default("num_workers", 0),
     )
 
     parser.add_argument(
         "--lr",
         type=float,
-        default=1e-4,
+        default=default("lr", 1e-4),
     )
     parser.add_argument(
         "--weight_decay",
         type=float,
-        default=1e-4,
+        default=default("weight_decay", 1e-4),
     )
 
     parser.add_argument(
         "--hidden_dim",
         type=int,
-        default=512,
+        default=default("hidden_dim", 512),
         help=(
             "MLP classifier hidden dimension. "
             "Set to 0 to use a linear classifier."
@@ -544,14 +617,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--dropout",
         type=float,
-        default=0.2,
+        default=default("dropout", 0.2),
     )
 
-    # dino_simple.py 使用的参数
+    # mlp.py 使用的参数
     parser.add_argument(
         "--pooling",
         type=str,
-        default="cls",
+        default=default("pooling", "cls"),
         choices=[
             "cls",
             "mean",
@@ -563,21 +636,21 @@ def parse_args() -> argparse.Namespace:
         ),
     )
 
-    # dino_attention.py 使用的参数
+    # attention.py 和 cait.py 使用的参数
     parser.add_argument(
         "--num_encoder_layers",
         type=int,
-        default=2,
+        default=default("num_encoder_layers", 2),
         help=(
             "Number of task-specific "
             "Transformer Encoder layers. "
-            "Only used for attention model."
+            "Only used for attention and cait models."
         ),
     )
     parser.add_argument(
         "--num_attention_heads",
         type=int,
-        default=0,
+        default=default("num_attention_heads", 0),
         help=(
             "Number of attention heads. "
             "Set to 0 to let the model "
@@ -587,7 +660,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--encoder_ffn_dim",
         type=int,
-        default=0,
+        default=default("encoder_ffn_dim", 0),
         help=(
             "Transformer FFN dimension. "
             "Set to 0 to let the model "
@@ -597,12 +670,44 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--encoder_dropout",
         type=float,
-        default=0.2,
+        default=default("encoder_dropout", 0.2),
+    )
+    parser.add_argument(
+        "--attention_dropout",
+        type=float,
+        default=default("attention_dropout", 0.0),
+        help=(
+            "Attention dropout. "
+            "Only used for cait model."
+        ),
+    )
+    parser.add_argument(
+        "--layer_scale_init_value",
+        type=float,
+        default=default("layer_scale_init_value", 1e-4),
+        help=(
+            "Layer scale init value for cait model. "
+            "Set to a negative value to disable layer scale."
+        ),
+    )
+    parser.add_argument(
+        "--cls_mode",
+        type=str,
+        default=default("cls_mode", "dino"),
+        choices=[
+            "dino",
+            "cait",
+        ],
+        help=(
+            "CLS token mode. "
+            "Only used for cait model."
+        ),
     )
 
     parser.add_argument(
         "--unfreeze_backbone",
         action="store_true",
+        default=default("unfreeze_backbone", False),
         help=(
             "Train the DINO backbone. "
             "By default the backbone is frozen."
@@ -612,7 +717,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--device",
         type=str,
-        default="auto",
+        default=default("device", "auto"),
         choices=[
             "auto",
             "cpu",
@@ -622,22 +727,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--seed",
         type=int,
-        default=42,
+        default=default("seed", 42),
     )
 
     parser.add_argument(
         "--use_weighted_sampler",
         action="store_true",
+        default=default("use_weighted_sampler", False),
     )
     parser.add_argument(
         "--disable_augmentation",
         action="store_true",
-    )
-
-    parser.add_argument(
-        "--early_stop_patience",
-        type=int,
-        default=5,
+        default=default("disable_augmentation", False),
     )
 
     return parser.parse_args()
@@ -651,7 +752,7 @@ def main() -> None:
         args.device
     )
 
-    # 分开保存 simple 和 attention，
+    # 分开保存 simple、attention 和 cait，
     # 防止同一个属性下的 checkpoint 相互覆盖。
     output_dir = (
         Path(args.output_dir)
@@ -671,6 +772,7 @@ def main() -> None:
     print(f"Attribute: {args.attribute_name}")
     print(f"Model type: {args.model_type}")
     print(f"DINO model: {model_name}")
+    print(f"Config: {args.config}")
     print(f"Output dir: {output_dir}")
     print(
         "Freeze backbone: "
@@ -726,7 +828,7 @@ def main() -> None:
             f"pooling={args.pooling}, "
             f"hidden_dim={args.hidden_dim}"
         )
-    else:
+    elif args.model_type == "attention":
         print(
             "Attention model config: "
             f"num_encoder_layers="
@@ -737,6 +839,26 @@ def main() -> None:
             f"{args.encoder_ffn_dim}, "
             f"encoder_dropout="
             f"{args.encoder_dropout}, "
+            f"hidden_dim="
+            f"{args.hidden_dim}"
+        )
+    else:
+        print(
+            "CaiT model config: "
+            f"num_encoder_layers="
+            f"{args.num_encoder_layers}, "
+            f"num_attention_heads="
+            f"{args.num_attention_heads}, "
+            f"encoder_ffn_dim="
+            f"{args.encoder_ffn_dim}, "
+            f"encoder_dropout="
+            f"{args.encoder_dropout}, "
+            f"attention_dropout="
+            f"{args.attention_dropout}, "
+            f"layer_scale_init_value="
+            f"{args.layer_scale_init_value}, "
+            f"cls_mode="
+            f"{args.cls_mode}, "
             f"hidden_dim="
             f"{args.hidden_dim}"
         )
@@ -754,11 +876,9 @@ def main() -> None:
         weight_decay=args.weight_decay,
     )
 
-    best_val_f1 = -1.0
-    best_val_loss = float("inf")
+    best_val_f1_macro = -float("inf")
     best_epoch = -1
 
-    epochs_without_improvement = 0
     history = []
 
     best_model_path = (
@@ -815,6 +935,12 @@ def main() -> None:
             f"epoch {epoch} val",
             val_metrics,
         )
+        print(
+            f"epoch {epoch} eval_loss="
+            f"{val_metrics['loss']:.4f} "
+            f"eval_f1_macro="
+            f"{val_metrics['f1_macro']:.4f}"
+        )
 
         save_checkpoint(
             path=latest_model_path,
@@ -833,46 +959,11 @@ def main() -> None:
             args=args,
         )
 
-        improved = is_best_metric_improved(
-            current_metrics=val_metrics,
-            best_f1=best_val_f1,
-            best_loss=best_val_loss
-        )
-        f1_improved = is_best_f1_improved(
-            current_metrics=val_metrics,
-            best_f1=best_val_f1,
-        )
+        val_f1_macro = val_metrics["f1_macro"]
+        improved = val_f1_macro > best_val_f1_macro
 
         if improved:
-            epochs_without_improvement = 0
-
-            if (
-                val_metrics["loss"]
-                < best_val_loss
-            ):
-                best_val_loss = (
-                    val_metrics["loss"]
-                )
-
-        else:
-            epochs_without_improvement += 1
-
-            print(
-                "No improvement for "
-                f"{epochs_without_improvement} "
-                "epoch(s). "
-                f"Best val f1_macro="
-                f"{best_val_f1:.4f}, "
-                f"best val loss="
-                f"{best_val_loss:.4f}, "
-                f"best epoch="
-                f"{best_epoch}."
-            )
-
-        if f1_improved:
-            best_val_f1 = (
-                val_metrics["f1_macro"]
-            )
+            best_val_f1_macro = val_f1_macro
             best_epoch = epoch
 
             save_checkpoint(
@@ -894,19 +985,21 @@ def main() -> None:
 
             print(
                 "Saved best checkpoint to "
-                f"{best_model_path}"
+                f"{best_model_path} "
+                f"(f1_macro={best_val_f1_macro:.4f})"
+            )
+        else:
+            print(
+                "No improvement. "
+                f"Current val f1_macro="
+                f"{val_f1_macro:.4f}, "
+                f"best val f1_macro="
+                f"{best_val_f1_macro:.4f}, "
+                f"best epoch="
+                f"{best_epoch}."
             )
 
         save_json(history,output_dir / "history.json")
-
-        if epochs_without_improvement >= args.early_stop_patience:
-            print(
-                "Early stopping triggered. "
-                "No improvement for "
-                f"{args.early_stop_patience} "
-                "consecutive epochs."
-            )
-            break
 
     if not best_model_path.exists():
         raise RuntimeError(
@@ -941,6 +1034,7 @@ def main() -> None:
         test_metrics,
     )
     print(f"Best epoch: {best_epoch}")
+    print(f"Best val f1_macro: {best_val_f1_macro:.4f}")
 
     cm = confusion_matrix(
         test_labels,
@@ -954,6 +1048,7 @@ def main() -> None:
         "model_type": args.model_type,
         "model_name": model_name,
         "best_epoch": best_epoch,
+        "best_val_f1_macro": best_val_f1_macro,
         "label2id": label2id,
         "id2label": id2label,
         "class_weights": (

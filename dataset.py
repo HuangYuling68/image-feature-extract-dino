@@ -498,7 +498,7 @@ def build_dataloaders(
 
 
 if __name__ == "__main__":
-    from model import build_image_processor
+    from models.dino import build_image_processor
 
     processor = build_image_processor(DEFAULT_MODEL_NAME)
 
