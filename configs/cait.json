@@ -16,6 +16,7 @@
   "attention_dropout": 0.0,
   "layer_scale_init_value": 0.0001,
   "cls_mode": "cait",
+  "project_dim": 384,
   "unfreeze_backbone": false,
   "device": "auto",
   "seed": 42,

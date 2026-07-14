@@ -294,6 +294,7 @@ class DinoCaiTAttributeClassifier(nn.Module):
         freeze_backbone: bool = True,
         cls_mode: str = "dino",
         use_register_tokens: bool = False,
+        project_dim: int = 0,
     ) -> None:
         super().__init__()
 
@@ -305,6 +306,7 @@ class DinoCaiTAttributeClassifier(nn.Module):
         self.freeze_backbone = freeze_backbone
         self.cls_mode = cls_mode
         self.use_register_tokens = use_register_tokens
+        self.project_dim = project_dim
         
         if self.cls_mode not in [
             "dino",
@@ -324,9 +326,24 @@ class DinoCaiTAttributeClassifier(nn.Module):
         self.feature_dim = int(
             self.backbone.config.hidden_size
         )
+
+        self.cait_dim = (
+            self.project_dim
+            if self.project_dim > 0
+            else self.feature_dim
+        )
+
+        if self.project_dim > 0:
+            self.token_projection = nn.Sequential(
+                nn.LayerNorm(self.feature_dim),
+                nn.Linear(self.feature_dim, self.project_dim),
+            )
+        else:
+            self.token_projection = None
+
         if self.cls_mode == "cait":
             self.task_cls = nn.Parameter(
-                torch.zeros(1, 1, self.feature_dim)
+                torch.zeros(1, 1, self.cait_dim)
             )
 
             nn.init.trunc_normal_(
@@ -347,12 +364,12 @@ class DinoCaiTAttributeClassifier(nn.Module):
         if num_attention_heads is None:
             num_attention_heads = max(
                 1,
-                self.feature_dim // 64,
+                self.cait_dim // 64,
             )
 
-        if self.feature_dim % num_attention_heads != 0:
+        if self.cait_dim % num_attention_heads != 0:
             raise ValueError(
-                f"feature_dim={self.feature_dim} must be divisible by "
+                f"cait_dim={self.cait_dim} must be divisible by "
                 f"num_attention_heads={num_attention_heads}"
             )
 
@@ -362,7 +379,7 @@ class DinoCaiTAttributeClassifier(nn.Module):
             )
 
         if encoder_ffn_dim is None:
-            encoder_ffn_dim = self.feature_dim * 2
+            encoder_ffn_dim = self.cait_dim * 2
 
         self.num_attention_heads = num_attention_heads
         self.encoder_ffn_dim = encoder_ffn_dim
@@ -373,7 +390,7 @@ class DinoCaiTAttributeClassifier(nn.Module):
         self.class_attention_blocks = nn.ModuleList(
             [
                 CaiTClassAttentionBlock(
-                    dim=self.feature_dim,
+                    dim=self.cait_dim,
                     num_heads=self.num_attention_heads,
                     ffn_dim=self.encoder_ffn_dim,
                     attention_dropout=self.attention_dropout,
@@ -385,11 +402,11 @@ class DinoCaiTAttributeClassifier(nn.Module):
         )
 
         self.task_output_norm = nn.LayerNorm(
-            self.feature_dim
+            self.cait_dim
         )
 
         self.classifier = MLPClassifierHead(
-            input_dim=self.feature_dim,
+            input_dim=self.cait_dim,
             num_classes=num_classes,
             hidden_dims=hidden_dims,
             dropout=classifier_dropout,
@@ -494,6 +511,9 @@ class DinoCaiTAttributeClassifier(nn.Module):
 
         tokens = self.extract_dino_tokens(pixel_values)
 
+        if self.token_projection is not None:
+            tokens = self.token_projection(tokens)
+
         if self.cls_mode == "cait":
             if self.task_cls is None:
                 raise RuntimeError(
@@ -583,6 +603,7 @@ def build_model(
     classifier_dropout: float = 0.2,
     freeze_backbone: bool = True,
     cls_mode: str = "dino",
+    project_dim: int = 0,
 ) -> DinoCaiTAttributeClassifier:
     return DinoCaiTAttributeClassifier(
         model_name=model_name,
@@ -597,6 +618,7 @@ def build_model(
         classifier_dropout=classifier_dropout,
         freeze_backbone=freeze_backbone,
         cls_mode=cls_mode,
+        project_dim=project_dim,
     )
 
 
@@ -614,11 +636,14 @@ if __name__ == "__main__":
         classifier_dropout=0.2,
         freeze_backbone=True,
         cls_mode="dino",
+        project_dim=0,
     )
 
     print(model)
     print(f"model_name: {model.model_name}")
     print(f"feature_dim: {model.feature_dim}")
+    print(f"cait_dim: {model.cait_dim}")
+    print(f"project_dim: {model.project_dim}")
     print(f"num_classes: {model.num_classes}")
     print(f"num_encoder_layers: {model.num_encoder_layers}")
     print(f"num_attention_heads: {model.num_attention_heads}")

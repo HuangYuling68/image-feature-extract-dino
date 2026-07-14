@@ -511,6 +511,7 @@ def build_selected_model(
             classifier_dropout=args.dropout,
             freeze_backbone=freeze_backbone,
             cls_mode=args.cls_mode,
+            project_dim=args.project_dim,
         )
 
         return model
@@ -725,6 +726,15 @@ def parse_args() -> argparse.Namespace:
             "Only used for cait model."
         ),
     )
+    parser.add_argument(
+        "--project_dim",
+        type=int,
+        default=default("project_dim", 0),
+        help=(
+            "Token projection bottleneck dimension. "
+            "Set to 0 to disable. Only used for cait model."
+        ),
+    )
 
     parser.add_argument(
         "--unfreeze_backbone",
@@ -879,6 +889,8 @@ def main() -> None:
             f"{args.layer_scale_init_value}, "
             f"cls_mode="
             f"{args.cls_mode}, "
+            f"project_dim="
+            f"{args.project_dim}, "
             f"hidden_dim="
             f"{args.hidden_dim}"
         )
