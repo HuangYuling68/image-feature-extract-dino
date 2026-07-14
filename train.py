@@ -1,5 +1,6 @@
 import argparse
 import json
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict
 
@@ -318,6 +319,26 @@ def save_json(
     )
 
 
+def get_task_state_dict(
+    model: nn.Module,
+) -> Dict[str, torch.Tensor]:
+    return {
+        name: tensor.detach().cpu()
+        for name, tensor in model.state_dict().items()
+        if not name.startswith("backbone.")
+    }
+
+
+def load_task_checkpoint(
+    model: nn.Module,
+    checkpoint: Dict[str, Any],
+) -> None:
+    model.load_state_dict(
+        checkpoint["task_model_state_dict"],
+        strict=False,
+    )
+
+
 def save_checkpoint(
     path: Path,
     model: nn.Module,
@@ -353,11 +374,12 @@ def save_checkpoint(
             .detach()
             .cpu()
         ),
-        "model_state_dict": (
-            model.state_dict()
-        ),
-        "classifier_state_dict": (
-            model.classifier.state_dict()
+        "checkpoint_type": "task_head_only",
+        "excluded_state_prefixes": [
+            "backbone.",
+        ],
+        "task_model_state_dict": get_task_state_dict(
+            model
         ),
         "optimizer_state_dict": (
             optimizer.state_dict()
@@ -754,13 +776,11 @@ def main() -> None:
 
     # 分开保存 simple、attention 和 cait，
     # 防止同一个属性下的 checkpoint 相互覆盖。
-    output_dir = (
-        Path(args.output_dir)
-        / args.model_type
-    )
-    output_dir.mkdir(
-        parents=True,
-        exist_ok=True,
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    output_dir = Path(args.output_dir)/f"{args.model_type}"/ f"{timestamp}"
+    save_json(
+        vars(args),
+        output_dir / "train_config.json",
     )
 
     model_name = resolve_model_name(
@@ -877,6 +897,7 @@ def main() -> None:
     )
 
     best_val_f1_macro = -float("inf")
+    best_val_loss = float("inf")
     best_epoch = -1
 
     history = []
@@ -960,10 +981,12 @@ def main() -> None:
         )
 
         val_f1_macro = val_metrics["f1_macro"]
-        improved = val_f1_macro > best_val_f1_macro
+        val_loss = val_metrics["loss"]
+        improved = (val_f1_macro > best_val_f1_macro) or (val_f1_macro == best_val_f1_macro and val_loss < best_val_loss)
 
         if improved:
             best_val_f1_macro = val_f1_macro
+            best_val_loss = val_loss
             best_epoch = epoch
 
             save_checkpoint(
@@ -1012,8 +1035,9 @@ def main() -> None:
         map_location=device,
     )
 
-    model.load_state_dict(
-        checkpoint["model_state_dict"]
+    load_task_checkpoint(
+        model,
+        checkpoint,
     )
 
     (
