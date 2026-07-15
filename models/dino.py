@@ -117,6 +117,21 @@ class DinoV3HubBackbone(nn.Module):
 
         return SimpleNamespace(last_hidden_state=last_hidden_state)
 
+    def get_intermediate_patch_tokens(
+        self,
+        pixel_values: Tensor,
+        layer_index: int,
+    ):
+        outputs = self.model.get_intermediate_layers(
+            pixel_values,
+            n=[layer_index],
+            return_class_token=False,
+            return_extra_tokens=False,
+            norm=True,
+        )
+        patch_tokens = outputs[0]
+        return SimpleNamespace(last_hidden_state=patch_tokens)
+
 
 class DinoV3ImageProcessor:
     def __init__(self, size: int = 224) -> None:

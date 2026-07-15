@@ -510,8 +510,8 @@ def build_selected_model(
             hidden_dims=hidden_dims,
             classifier_dropout=args.dropout,
             freeze_backbone=freeze_backbone,
-            cls_mode=args.cls_mode,
             project_dim=args.project_dim,
+            dino_layer_index=args.dino_layer_index,
         )
 
         return model
@@ -714,25 +714,21 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--cls_mode",
-        type=str,
-        default=default("cls_mode", "dino"),
-        choices=[
-            "dino",
-            "cait",
-        ],
-        help=(
-            "CLS token mode. "
-            "Only used for cait model."
-        ),
-    )
-    parser.add_argument(
         "--project_dim",
         type=int,
         default=default("project_dim", 0),
         help=(
             "Token projection bottleneck dimension. "
             "Set to 0 to disable. Only used for cait model."
+        ),
+    )
+    parser.add_argument(
+        "--dino_layer_index",
+        type=int,
+        default=default("dino_layer_index", -1),
+        help=(
+            "DINO block index used to extract tokens for cait. "
+            "Set to -1 to use the final layer."
         ),
     )
 
@@ -887,10 +883,10 @@ def main() -> None:
             f"{args.attention_dropout}, "
             f"layer_scale_init_value="
             f"{args.layer_scale_init_value}, "
-            f"cls_mode="
-            f"{args.cls_mode}, "
             f"project_dim="
             f"{args.project_dim}, "
+            f"dino_layer_index="
+            f"{args.dino_layer_index}, "
             f"hidden_dim="
             f"{args.hidden_dim}"
         )

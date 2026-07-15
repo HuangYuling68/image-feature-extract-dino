@@ -292,9 +292,8 @@ class DinoCaiTAttributeClassifier(nn.Module):
         hidden_dims: Optional[List[int]] = None,
         classifier_dropout: float = 0.2,
         freeze_backbone: bool = True,
-        cls_mode: str = "dino",
-        use_register_tokens: bool = False,
         project_dim: int = 0,
+        dino_layer_index: int = -1,
     ) -> None:
         super().__init__()
 
@@ -304,17 +303,14 @@ class DinoCaiTAttributeClassifier(nn.Module):
         self.num_classes = num_classes
         self.num_encoder_layers = num_encoder_layers
         self.freeze_backbone = freeze_backbone
-        self.cls_mode = cls_mode
-        self.use_register_tokens = use_register_tokens
         self.project_dim = project_dim
-        
-        if self.cls_mode not in [
-            "dino",
-            "cait",
-        ]:
+        self.dino_layer_index = dino_layer_index
+
+        if self.project_dim < 0:
+            raise ValueError("project_dim must be greater than or equal to 0")
+        if self.dino_layer_index < -1:
             raise ValueError(
-                "cls_mode must be one of "
-                "['dino', 'cait']"
+                "dino_layer_index must be -1 or a non-negative block index"
             )
         self.backbone = build_backbone(model_name)
 
@@ -341,17 +337,15 @@ class DinoCaiTAttributeClassifier(nn.Module):
         else:
             self.token_projection = None
 
-        if self.cls_mode == "cait":
-            self.task_cls = nn.Parameter(
-                torch.zeros(1, 1, self.cait_dim)
-            )
+        self.task_cls = nn.Parameter(
+            torch.zeros(1, 1, self.cait_dim)
+        )
 
-            nn.init.trunc_normal_(
-                self.task_cls,
-                std=0.02,
-            )
-        else:
-            self.task_cls = None
+        nn.init.trunc_normal_(
+            self.task_cls,
+            std=0.02,
+        )
+
         self.num_register_tokens = int(
             getattr(
                 self.backbone.config,
@@ -457,41 +451,59 @@ class DinoCaiTAttributeClassifier(nn.Module):
         )
 
         with context:
-            outputs = self.backbone(
-                pixel_values=pixel_values,
-            )
+            if self.dino_layer_index == -1:
+                outputs = self.backbone(
+                    pixel_values=pixel_values,
+                )
+                last_hidden_state = cast(
+                    Tensor,
+                    outputs.last_hidden_state,
+                )
+                patch_tokens = last_hidden_state[
+                    :,
+                    1 + self.num_register_tokens:,
+                ]
+            elif hasattr(
+                self.backbone,
+                "get_intermediate_patch_tokens",
+            ):
+                outputs = self.backbone.get_intermediate_patch_tokens(
+                    pixel_values=pixel_values,
+                    layer_index=self.dino_layer_index,
+                )
+                patch_tokens = cast(
+                    Tensor,
+                    outputs.last_hidden_state,
+                )
+            else:
+                outputs = self.backbone(
+                    pixel_values=pixel_values,
+                    output_hidden_states=True,
+                )
+                hidden_states = outputs.hidden_states
+                hidden_state_index = self.dino_layer_index + 1
 
-        last_hidden_state = cast(
-            Tensor,
-            outputs.last_hidden_state,
-        )
+                if hidden_state_index >= len(hidden_states):
+                    raise ValueError(
+                        f"dino_layer_index={self.dino_layer_index} "
+                        f"is out of range for "
+                        f"{len(hidden_states) - 1} DINO layers."
+                    )
 
-        if (
-            self.use_register_tokens
-            or self.num_register_tokens == 0
-        ):
-            return last_hidden_state
-
-        cls_token = last_hidden_state[:, :1]
-
-        patch_start_index = 1 + self.num_register_tokens
-        patch_tokens = last_hidden_state[:, patch_start_index:]
+                patch_tokens = hidden_states[hidden_state_index][
+                    :,
+                    1 + self.num_register_tokens:,
+                ]
 
         if patch_tokens.size(1) == 0:
             raise RuntimeError(
                 "No patch tokens were extracted from the backbone. "
-                f"last_hidden_state shape: "
-                f"{tuple(last_hidden_state.shape)}, "
+                f"patch_tokens shape: "
+                f"{tuple(patch_tokens.shape)}, "
                 f"num_register_tokens: {self.num_register_tokens}"
             )
 
-        return torch.cat(
-            [
-                cls_token,
-                patch_tokens,
-            ],
-            dim=1,
-        )
+        return patch_tokens
 
     def extract_features(
         self,
@@ -502,11 +514,8 @@ class DinoCaiTAttributeClassifier(nn.Module):
 
             [batch_size, feature_dim]
 
-        cls_mode="dino":
-            [DINO_CLS, patch_1, patch_2, ...]
-
-        cls_mode="cait":
-            [task_CLS, DINO_CLS, patch_1, patch_2, ...]
+        tokens:
+            [task_CLS, patch_1, patch_2, ...]
         """
 
         tokens = self.extract_dino_tokens(pixel_values)
@@ -514,17 +523,11 @@ class DinoCaiTAttributeClassifier(nn.Module):
         if self.token_projection is not None:
             tokens = self.token_projection(tokens)
 
-        if self.cls_mode == "cait":
-            if self.task_cls is None:
-                raise RuntimeError(
-                    "task_cls is None when cls_mode='cait'"
-                )
+        batch_size = tokens.size(0)
 
-            batch_size = tokens.size(0)
+        task_cls = self.task_cls.expand(batch_size, -1, -1)
 
-            task_cls = self.task_cls.expand(batch_size, -1, -1)
-
-            tokens = torch.cat([task_cls, tokens], dim=1)
+        tokens = torch.cat([task_cls, tokens], dim=1)
 
         for block in self.class_attention_blocks:
             tokens = block(tokens)
@@ -602,8 +605,8 @@ def build_model(
     hidden_dims: Optional[List[int]] = None,
     classifier_dropout: float = 0.2,
     freeze_backbone: bool = True,
-    cls_mode: str = "dino",
     project_dim: int = 0,
+    dino_layer_index: int = -1,
 ) -> DinoCaiTAttributeClassifier:
     return DinoCaiTAttributeClassifier(
         model_name=model_name,
@@ -617,8 +620,8 @@ def build_model(
         hidden_dims=hidden_dims,
         classifier_dropout=classifier_dropout,
         freeze_backbone=freeze_backbone,
-        cls_mode=cls_mode,
         project_dim=project_dim,
+        dino_layer_index=dino_layer_index,
     )
 
 
@@ -635,8 +638,8 @@ if __name__ == "__main__":
         hidden_dims=[512],
         classifier_dropout=0.2,
         freeze_backbone=True,
-        cls_mode="dino",
         project_dim=0,
+        dino_layer_index=-1,
     )
 
     print(model)
@@ -644,10 +647,10 @@ if __name__ == "__main__":
     print(f"feature_dim: {model.feature_dim}")
     print(f"cait_dim: {model.cait_dim}")
     print(f"project_dim: {model.project_dim}")
+    print(f"dino_layer_index: {model.dino_layer_index}")
     print(f"num_classes: {model.num_classes}")
     print(f"num_encoder_layers: {model.num_encoder_layers}")
     print(f"num_attention_heads: {model.num_attention_heads}")
     print(f"encoder_ffn_dim: {model.encoder_ffn_dim}")
     print(f"num_register_tokens: {model.num_register_tokens}")
     print(f"freeze_backbone: {model.freeze_backbone}")
-    print(f"cls_mode: {model.cls_mode}")
