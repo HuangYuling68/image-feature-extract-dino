@@ -23,23 +23,7 @@ from models.mlp import build_model as build_simple_model
 from models.dino import build_image_processor, resolve_model_name
 
 
-
-CATEGORY_NAME = "pipe_elbow"
-ATTRIBUTE_NAME = "material_appearance"
-
-DEFAULT_OUTPUT_DIR = (
-    Path("outputs")
-    / "models"
-    / CATEGORY_NAME
-    / ATTRIBUTE_NAME
-)
-
-CONFIG_DIR = Path("configs")
-MODEL_CONFIG_PATHS = {
-    "simple": CONFIG_DIR / "simple.json",
-    "attention": CONFIG_DIR / "attention.json",
-    "cait": CONFIG_DIR / "cait.json",
-}
+CONFIG_PATH = Path(__file__).resolve().parent / "configs.json"
 
 
 def load_config_defaults(config_path: Path) -> Dict[str, Any]:
@@ -543,16 +527,20 @@ def parse_args() -> argparse.Namespace:
     )
 
     config_args, _ = config_parser.parse_known_args()
-    selected_model_type = config_args.model_type or "simple"
     config_path = (
         Path(config_args.config)
         if config_args.config
-        else MODEL_CONFIG_PATHS[selected_model_type]
+        else CONFIG_PATH
     )
     config_defaults = load_config_defaults(config_path)
+    selected_model_type = (
+        config_args.model_type
+        or config_defaults.get("model_type", "cait")
+    )
 
     def default(name: str, fallback: Any) -> Any:
         return config_defaults.get(name, fallback)
+
 
     parser = argparse.ArgumentParser()
 
@@ -565,12 +553,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--category_name",
         type=str,
-        default=default("category_name", CATEGORY_NAME),
+        default="pipe_elbow",
     )
     parser.add_argument(
         "--attribute_name",
         type=str,
-        default=default("attribute_name", ATTRIBUTE_NAME),
+        default="material_appearance",
     )
 
     parser.add_argument(
@@ -598,7 +586,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--output_dir",
         type=str,
-        default=default("output_dir", str(DEFAULT_OUTPUT_DIR)),
+        default=default("output_dir", "outputs"),
     )
 
     parser.add_argument(
@@ -783,10 +771,10 @@ def main() -> None:
     # 分开保存 simple、attention 和 cait，
     # 防止同一个属性下的 checkpoint 相互覆盖。
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_dir = Path(args.output_dir)/f"{args.model_type}"/ f"{timestamp}"
+    model_dir = Path(args.output_dir)/"models"/f"{args.category_name}"/f"{args.attribute_name}"/ f"{timestamp}"
     save_json(
         vars(args),
-        output_dir / "train_config.json",
+        model_dir / "model_config.json",
     )
 
     model_name = resolve_model_name(
@@ -799,7 +787,7 @@ def main() -> None:
     print(f"Model type: {args.model_type}")
     print(f"DINO model: {model_name}")
     print(f"Config: {args.config}")
-    print(f"Output dir: {output_dir}")
+    print(f"Output dir: {model_dir}")
     print(
         "Freeze backbone: "
         f"{not args.unfreeze_backbone}"
@@ -911,11 +899,11 @@ def main() -> None:
     history = []
 
     best_model_path = (
-        output_dir
+        model_dir
         / f"{args.attribute_name}_best.pt"
     )
     latest_model_path = (
-        output_dir
+        model_dir
         / f"{args.attribute_name}_latest.pt"
     )
 
@@ -1030,7 +1018,7 @@ def main() -> None:
                 f"{best_epoch}."
             )
 
-        save_json(history,output_dir / "history.json")
+        save_json(history,model_dir / "history.json")
 
     if not best_model_path.exists():
         raise RuntimeError(
@@ -1095,7 +1083,7 @@ def main() -> None:
     }
 
     metrics_path = (
-        output_dir
+        model_dir
         / "metrics.json"
     )
 
@@ -1114,7 +1102,7 @@ def main() -> None:
     )
 
     test_pred_path = (
-        output_dir
+        model_dir
         / "test_predictions.csv"
     )
 

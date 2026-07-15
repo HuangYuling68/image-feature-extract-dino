@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
-from typing import List, Optional, cast
+from typing import Any, Dict, List, Optional, cast
 
 import numpy as np
 import torch
@@ -30,8 +31,7 @@ DINO_MODEL_CANDIDATES = {
     "dinov3_vit7b16": "dinov3_vit7b16",
 }
 
-DINOV3_REPO_DIR = Path(r"D:\DINOv3\dinov3")
-DINOV3_WEIGHTS_DIR = Path(r"D:\DINOv3\DINOv3-ViT-LVD-1689M")
+CONFIG_PATH = Path(__file__).resolve().parent.parent / "configs.json"
 DINOV3_CHECKPOINTS = {
     "dinov3_vits16": "dinov3_vits16_pretrain_lvd1689m-08c60483.pth",
     "dinov3_vits16plus": "dinov3_vits16plus_pretrain_lvd1689m-4057cbaa.pth",
@@ -44,6 +44,31 @@ DINOV3_CHECKPOINTS = {
 
 def resolve_model_name(model_name: str) -> str:
     return DINO_MODEL_CANDIDATES.get(model_name, model_name)
+
+
+def load_project_config() -> Dict[str, Any]:
+    if not CONFIG_PATH.exists():
+        raise FileNotFoundError(
+            f"Project config not found: {CONFIG_PATH}"
+        )
+
+    with CONFIG_PATH.open("r", encoding="utf-8") as f:
+        config = json.load(f)
+
+    if not isinstance(config, dict):
+        raise ValueError(
+            f"Project config must be a JSON object: {CONFIG_PATH}"
+        )
+
+    return config
+
+
+def get_dinov3_paths() -> tuple[Path, Path]:
+    config = load_project_config()
+    repo_dir = Path(config["dinov3_repo_dir"]).expanduser()
+    weights_dir = Path(config["dinov3_weights_dir"]).expanduser()
+
+    return repo_dir, weights_dir
 
 
 def is_dinov3_model(model_name: str) -> bool:
@@ -68,10 +93,11 @@ class DinoV3HubBackbone(nn.Module):
         super().__init__()
 
         hub_name = resolve_dinov3_hub_name(model_name)
-        checkpoint_path = DINOV3_WEIGHTS_DIR / DINOV3_CHECKPOINTS[hub_name]
+        repo_dir, weights_dir = get_dinov3_paths()
+        checkpoint_path = weights_dir / DINOV3_CHECKPOINTS[hub_name]
 
         self.model = torch.hub.load(
-            str(DINOV3_REPO_DIR),
+            str(repo_dir),
             hub_name,
             source="local",
             weights=str(checkpoint_path),
