@@ -553,12 +553,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--category_name",
         type=str,
-        default="pipe_elbow",
+        default=default("category_name", "pipe_elbow"),
     )
     parser.add_argument(
         "--attribute_name",
         type=str,
-        default="material_appearance",
+        default=default("attribute_name", "material_appearance"),
     )
 
     parser.add_argument(
