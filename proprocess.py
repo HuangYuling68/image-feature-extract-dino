@@ -4,7 +4,7 @@ from PIL import Image, ImageOps
 from tqdm import tqdm
 
 
-CATEGORY_NAME = "pipe_elbow"
+CATEGORY_NAME = "safety_helmet"
 
 INPUT_DIR = Path("data") / CATEGORY_NAME / "images"
 OUTPUT_DIR = Path("data") / CATEGORY_NAME / "processed"

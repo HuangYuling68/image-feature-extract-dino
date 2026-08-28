@@ -2,8 +2,12 @@ import argparse
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import torch
 import torch.nn as nn
@@ -494,8 +498,10 @@ def build_selected_model(
             hidden_dims=hidden_dims,
             classifier_dropout=args.dropout,
             freeze_backbone=freeze_backbone,
-            project_dim=args.project_dim,
             dino_layer_index=args.dino_layer_index,
+            dino_layer_indices=args.dino_layer_indices,
+            layer_fusion_init=args.layer_fusion_init,
+            layer_fusion_temperature=args.layer_fusion_temperature,
         )
 
         return model
@@ -702,21 +708,54 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
-        "--project_dim",
-        type=int,
-        default=default("project_dim", 0),
-        help=(
-            "Token projection bottleneck dimension. "
-            "Set to 0 to disable. Only used for cait model."
-        ),
-    )
-    parser.add_argument(
         "--dino_layer_index",
         type=int,
         default=default("dino_layer_index", -1),
         help=(
-            "DINO block index used to extract tokens for cait. "
+            "Single DINO block index used to extract tokens for cait. "
             "Set to -1 to use the final layer."
+        ),
+    )
+    parser.add_argument(
+        "--dino_layer_indices",
+        type=int,
+        nargs="*",
+        default=default("dino_layer_indices", []),
+        help=(
+            "Optional DINO layer list for learned layer fusion. "
+            "When two or more values are provided, cait learns a "
+            "softmax-weighted sum of those layer patch tokens."
+        ),
+    )
+    parser.add_argument(
+        "--layer_fusion_init",
+        type=str,
+        default=default("layer_fusion_init", "last"),
+        choices=[
+            "last",
+            "uniform",
+        ],
+        help=(
+            "Initial layer fusion weights. Only used when "
+            "--dino_layer_indices has at least two layers."
+        ),
+    )
+    parser.add_argument(
+        "--layer_fusion_temperature",
+        type=float,
+        default=default("layer_fusion_temperature", 1.0),
+        help=(
+            "Softmax temperature for learned layer fusion. Only used "
+            "when --dino_layer_indices has at least two layers."
+        ),
+    )
+    parser.add_argument(
+        "--layer_fusion_lr",
+        type=float,
+        default=default("layer_fusion_lr", 0.0),
+        help=(
+            "Learning rate for learned layer fusion parameters. "
+            "Set to 0 to use --lr."
         ),
     )
 
@@ -758,6 +797,193 @@ def parse_args() -> argparse.Namespace:
     )
 
     return parser.parse_args()
+
+
+def build_optimizer(
+    model: nn.Module,
+    args: argparse.Namespace,
+) -> torch.optim.Optimizer:
+    fusion_params: List[nn.Parameter] = []
+
+    if (
+        args.model_type == "cait"
+        and hasattr(model, "get_layer_fusion_parameters")
+    ):
+        fusion_params = list(
+            model.get_layer_fusion_parameters()
+        )
+
+    if not fusion_params:
+        return torch.optim.AdamW(
+            model.get_trainable_parameters(),
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+        )
+
+    fusion_param_ids = {
+        id(param)
+        for param in fusion_params
+    }
+    base_params = [
+        param
+        for param in model.get_trainable_parameters()
+        if id(param) not in fusion_param_ids
+    ]
+    fusion_lr = (
+        args.layer_fusion_lr
+        if args.layer_fusion_lr > 0
+        else args.lr
+    )
+
+    return torch.optim.AdamW(
+        [
+            {
+                "params": base_params,
+                "lr": args.lr,
+                "weight_decay": args.weight_decay,
+            },
+            {
+                "params": fusion_params,
+                "lr": fusion_lr,
+                "weight_decay": 0.0,
+            },
+        ]
+    )
+
+
+def get_layer_fusion_summary(
+    model: nn.Module,
+) -> Any:
+    if hasattr(model, "get_layer_fusion_summary"):
+        return model.get_layer_fusion_summary()
+
+    return None
+
+
+def plot_loss_curve(
+    history: List[Dict[str, Any]],
+    path: Path,
+) -> None:
+    if not history:
+        return
+
+    epochs = [
+        item["epoch"]
+        for item in history
+    ]
+    train_loss = [
+        item["train"]["loss"]
+        for item in history
+    ]
+    val_loss = [
+        item["val"]["loss"]
+        for item in history
+    ]
+
+    path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    fig, ax = plt.subplots(
+        figsize=(8, 5),
+        dpi=150,
+    )
+    ax.plot(
+        epochs,
+        train_loss,
+        marker="o",
+        label="train_loss",
+    )
+    ax.plot(
+        epochs,
+        val_loss,
+        marker="o",
+        label="val_loss",
+    )
+    ax.set_xlabel("epoch")
+    ax.set_ylabel("loss")
+    ax.set_title("Training Loss")
+    ax.grid(
+        True,
+        linestyle="--",
+        alpha=0.35,
+    )
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def plot_layer_fusion_weights(
+    history: List[Dict[str, Any]],
+    path: Path,
+) -> None:
+    fusion_history = [
+        item.get("layer_fusion")
+        for item in history
+        if item.get("layer_fusion") is not None
+    ]
+
+    if not fusion_history:
+        return
+
+    layer_indices = fusion_history[0]["layer_indices"]
+    epochs = [
+        item["epoch"]
+        for item in history
+        if item.get("layer_fusion") is not None
+    ]
+
+    path.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    fig, ax = plt.subplots(
+        figsize=(8, 5),
+        dpi=150,
+    )
+
+    for weight_index, layer_index in enumerate(layer_indices):
+        weights = [
+            fusion["weights"][weight_index]
+            for fusion in fusion_history
+        ]
+        ax.plot(
+            epochs,
+            weights,
+            marker="o",
+            label=f"layer {layer_index}",
+        )
+
+    ax.set_xlabel("epoch")
+    ax.set_ylabel("softmax weight")
+    ax.set_title("DINO Layer Fusion Weights")
+    ax.set_ylim(0.0, 1.0)
+    ax.grid(
+        True,
+        linestyle="--",
+        alpha=0.35,
+    )
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def save_training_plots(
+    history: List[Dict[str, Any]],
+    model_dir: Path,
+) -> None:
+    plot_loss_curve(
+        history,
+        model_dir / "loss_curve.png",
+    )
+    plot_layer_fusion_weights(
+        history,
+        model_dir / "layer_fusion_weights.png",
+    )
 
 
 def main() -> None:
@@ -871,10 +1097,16 @@ def main() -> None:
             f"{args.attention_dropout}, "
             f"layer_scale_init_value="
             f"{args.layer_scale_init_value}, "
-            f"project_dim="
-            f"{args.project_dim}, "
             f"dino_layer_index="
             f"{args.dino_layer_index}, "
+            f"dino_layer_indices="
+            f"{args.dino_layer_indices}, "
+            f"layer_fusion_init="
+            f"{args.layer_fusion_init}, "
+            f"layer_fusion_temperature="
+            f"{args.layer_fusion_temperature}, "
+            f"layer_fusion_lr="
+            f"{args.layer_fusion_lr}, "
             f"hidden_dim="
             f"{args.hidden_dim}"
         )
@@ -886,10 +1118,9 @@ def main() -> None:
     else:
         criterion = nn.CrossEntropyLoss()
 
-    optimizer = torch.optim.AdamW(
-        model.get_trainable_parameters(),
-        lr=args.lr,
-        weight_decay=args.weight_decay,
+    optimizer = build_optimizer(
+        model=model,
+        args=args,
     )
 
     best_val_f1_macro = -float("inf")
@@ -941,6 +1172,7 @@ def main() -> None:
                 "epoch": epoch,
                 "train": train_metrics,
                 "val": val_metrics,
+                "layer_fusion": get_layer_fusion_summary(model),
             }
         )
 
@@ -1019,6 +1251,10 @@ def main() -> None:
             )
 
         save_json(history,model_dir / "history.json")
+        save_training_plots(
+            history=history,
+            model_dir=model_dir,
+        )
 
     if not best_model_path.exists():
         raise RuntimeError(
@@ -1077,6 +1313,7 @@ def main() -> None:
             .cpu()
             .tolist()
         ),
+        "layer_fusion": get_layer_fusion_summary(model),
         "test_metrics": test_metrics,
         "confusion_matrix": cm,
         "args": vars(args),

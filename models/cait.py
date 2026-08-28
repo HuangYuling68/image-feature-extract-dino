@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from typing import Dict, List, Optional, Union, cast
+from typing import Dict, List, Optional, Sequence, Union, cast
 
 import torch
 import torch.nn as nn
@@ -260,6 +260,77 @@ class CaiTClassAttentionBlock(nn.Module):
         return tokens
 
 
+class DinoLayerWeightedFusion(nn.Module):
+    def __init__(
+        self,
+        feature_dim: int,
+        layer_indices: Sequence[int],
+        init: str = "last",
+        temperature: float = 1.0,
+    ) -> None:
+        super().__init__()
+
+        if len(layer_indices) < 2:
+            raise ValueError(
+                "DinoLayerWeightedFusion requires at least two layers."
+            )
+        if temperature <= 0:
+            raise ValueError("layer_fusion_temperature must be greater than 0")
+
+        self.layer_indices = list(layer_indices)
+        self.temperature = temperature
+        self.layer_norms = nn.ModuleList(
+            nn.LayerNorm(feature_dim)
+            for _ in self.layer_indices
+        )
+
+        logits = torch.zeros(len(self.layer_indices))
+        if init == "last":
+            logits.fill_(-2.0)
+            logits[-1] = 2.0
+        elif init == "uniform":
+            pass
+        else:
+            raise ValueError(
+                "layer_fusion_init must be either 'last' or 'uniform'"
+            )
+
+        self.layer_logits = nn.Parameter(logits)
+
+    def get_weights(self) -> Tensor:
+        return torch.softmax(
+            self.layer_logits / self.temperature,
+            dim=0,
+        )
+
+    def forward(
+        self,
+        tokens_by_layer: Sequence[Tensor],
+    ) -> Tensor:
+        if len(tokens_by_layer) != len(self.layer_indices):
+            raise ValueError(
+                f"Expected {len(self.layer_indices)} token tensors, "
+                f"got {len(tokens_by_layer)}."
+            )
+
+        weights = self.get_weights()
+        fused_tokens = None
+
+        for index, tokens in enumerate(tokens_by_layer):
+            tokens = self.layer_norms[index](tokens)
+            weighted_tokens = tokens * weights[index]
+
+            if fused_tokens is None:
+                fused_tokens = weighted_tokens
+            else:
+                fused_tokens = fused_tokens + weighted_tokens
+
+        if fused_tokens is None:
+            raise RuntimeError("No DINO tokens were provided for fusion.")
+
+        return fused_tokens
+
+
 class DinoCaiTAttributeClassifier(nn.Module):
     """
     DINO + CaiT Class-Attention 属性分类模型。
@@ -292,8 +363,10 @@ class DinoCaiTAttributeClassifier(nn.Module):
         hidden_dims: Optional[List[int]] = None,
         classifier_dropout: float = 0.2,
         freeze_backbone: bool = True,
-        project_dim: int = 0,
         dino_layer_index: int = -1,
+        dino_layer_indices: Optional[Sequence[int]] = None,
+        layer_fusion_init: str = "last",
+        layer_fusion_temperature: float = 1.0,
     ) -> None:
         super().__init__()
 
@@ -303,15 +376,23 @@ class DinoCaiTAttributeClassifier(nn.Module):
         self.num_classes = num_classes
         self.num_encoder_layers = num_encoder_layers
         self.freeze_backbone = freeze_backbone
-        self.project_dim = project_dim
         self.dino_layer_index = dino_layer_index
+        self.dino_layer_indices = (
+            list(dino_layer_indices)
+            if dino_layer_indices
+            else []
+        )
 
-        if self.project_dim < 0:
-            raise ValueError("project_dim must be greater than or equal to 0")
         if self.dino_layer_index < -1:
             raise ValueError(
                 "dino_layer_index must be -1 or a non-negative block index"
             )
+        for layer_index in self.dino_layer_indices:
+            if layer_index < -1:
+                raise ValueError(
+                    "dino_layer_indices must contain -1 or non-negative "
+                    "block indices"
+                )
         self.backbone = build_backbone(model_name)
 
         if not hasattr(self.backbone.config, "hidden_size"):
@@ -323,22 +404,19 @@ class DinoCaiTAttributeClassifier(nn.Module):
             self.backbone.config.hidden_size
         )
 
-        self.cait_dim = (
-            self.project_dim
-            if self.project_dim > 0
-            else self.feature_dim
+        self.layer_fusion = (
+            DinoLayerWeightedFusion(
+                feature_dim=self.feature_dim,
+                layer_indices=self.dino_layer_indices,
+                init=layer_fusion_init,
+                temperature=layer_fusion_temperature,
+            )
+            if len(self.dino_layer_indices) > 1
+            else None
         )
 
-        if self.project_dim > 0:
-            self.token_projection = nn.Sequential(
-                nn.LayerNorm(self.feature_dim),
-                nn.Linear(self.feature_dim, self.project_dim),
-            )
-        else:
-            self.token_projection = None
-
         self.task_cls = nn.Parameter(
-            torch.zeros(1, 1, self.cait_dim)
+            torch.zeros(1, 1, self.feature_dim)
         )
 
         nn.init.trunc_normal_(
@@ -358,12 +436,12 @@ class DinoCaiTAttributeClassifier(nn.Module):
         if num_attention_heads is None:
             num_attention_heads = max(
                 1,
-                self.cait_dim // 64,
+                self.feature_dim // 64,
             )
 
-        if self.cait_dim % num_attention_heads != 0:
+        if self.feature_dim % num_attention_heads != 0:
             raise ValueError(
-                f"cait_dim={self.cait_dim} must be divisible by "
+                f"feature_dim={self.feature_dim} must be divisible by "
                 f"num_attention_heads={num_attention_heads}"
             )
 
@@ -373,7 +451,7 @@ class DinoCaiTAttributeClassifier(nn.Module):
             )
 
         if encoder_ffn_dim is None:
-            encoder_ffn_dim = self.cait_dim * 2
+            encoder_ffn_dim = self.feature_dim * 2
 
         self.num_attention_heads = num_attention_heads
         self.encoder_ffn_dim = encoder_ffn_dim
@@ -384,7 +462,7 @@ class DinoCaiTAttributeClassifier(nn.Module):
         self.class_attention_blocks = nn.ModuleList(
             [
                 CaiTClassAttentionBlock(
-                    dim=self.cait_dim,
+                    dim=self.feature_dim,
                     num_heads=self.num_attention_heads,
                     ffn_dim=self.encoder_ffn_dim,
                     attention_dropout=self.attention_dropout,
@@ -396,11 +474,11 @@ class DinoCaiTAttributeClassifier(nn.Module):
         )
 
         self.task_output_norm = nn.LayerNorm(
-            self.cait_dim
+            self.feature_dim
         )
 
         self.classifier = MLPClassifierHead(
-            input_dim=self.cait_dim,
+            input_dim=self.feature_dim,
             num_classes=num_classes,
             hidden_dims=hidden_dims,
             dropout=classifier_dropout,
@@ -440,9 +518,38 @@ class DinoCaiTAttributeClassifier(nn.Module):
             if param.requires_grad
         )
 
-    def extract_dino_tokens(
+    def get_layer_fusion_parameters(self):
+        if self.layer_fusion is None:
+            return ()
+
+        return tuple(
+            param
+            for param in self.layer_fusion.parameters()
+            if param.requires_grad
+        )
+
+    def get_layer_fusion_summary(self) -> Optional[Dict[str, object]]:
+        if self.layer_fusion is None:
+            return None
+
+        weights = (
+            self.layer_fusion
+            .get_weights()
+            .detach()
+            .cpu()
+            .tolist()
+        )
+
+        return {
+            "layer_indices": self.layer_fusion.layer_indices,
+            "weights": weights,
+            "temperature": self.layer_fusion.temperature,
+        }
+
+    def extract_dino_tokens_from_layer(
         self,
         pixel_values: Tensor,
+        layer_index: int,
     ) -> Tensor:
         context = (
             torch.no_grad()
@@ -451,7 +558,7 @@ class DinoCaiTAttributeClassifier(nn.Module):
         )
 
         with context:
-            if self.dino_layer_index == -1:
+            if layer_index == -1:
                 outputs = self.backbone(
                     pixel_values=pixel_values,
                 )
@@ -469,7 +576,7 @@ class DinoCaiTAttributeClassifier(nn.Module):
             ):
                 outputs = self.backbone.get_intermediate_patch_tokens(
                     pixel_values=pixel_values,
-                    layer_index=self.dino_layer_index,
+                    layer_index=layer_index,
                 )
                 patch_tokens = cast(
                     Tensor,
@@ -481,11 +588,11 @@ class DinoCaiTAttributeClassifier(nn.Module):
                     output_hidden_states=True,
                 )
                 hidden_states = outputs.hidden_states
-                hidden_state_index = self.dino_layer_index + 1
+                hidden_state_index = layer_index + 1
 
                 if hidden_state_index >= len(hidden_states):
                     raise ValueError(
-                        f"dino_layer_index={self.dino_layer_index} "
+                        f"dino_layer_index={layer_index} "
                         f"is out of range for "
                         f"{len(hidden_states) - 1} DINO layers."
                     )
@@ -505,6 +612,31 @@ class DinoCaiTAttributeClassifier(nn.Module):
 
         return patch_tokens
 
+    def extract_dino_tokens(
+        self,
+        pixel_values: Tensor,
+    ) -> Tensor:
+        if self.layer_fusion is None:
+            layer_index = (
+                self.dino_layer_indices[0]
+                if len(self.dino_layer_indices) == 1
+                else self.dino_layer_index
+            )
+            return self.extract_dino_tokens_from_layer(
+                pixel_values=pixel_values,
+                layer_index=layer_index,
+            )
+
+        tokens_by_layer = [
+            self.extract_dino_tokens_from_layer(
+                pixel_values=pixel_values,
+                layer_index=layer_index,
+            )
+            for layer_index in self.dino_layer_indices
+        ]
+
+        return self.layer_fusion(tokens_by_layer)
+
     def extract_features(
         self,
         pixel_values: Tensor,
@@ -519,9 +651,6 @@ class DinoCaiTAttributeClassifier(nn.Module):
         """
 
         tokens = self.extract_dino_tokens(pixel_values)
-
-        if self.token_projection is not None:
-            tokens = self.token_projection(tokens)
 
         batch_size = tokens.size(0)
 
@@ -605,8 +734,10 @@ def build_model(
     hidden_dims: Optional[List[int]] = None,
     classifier_dropout: float = 0.2,
     freeze_backbone: bool = True,
-    project_dim: int = 0,
     dino_layer_index: int = -1,
+    dino_layer_indices: Optional[Sequence[int]] = None,
+    layer_fusion_init: str = "last",
+    layer_fusion_temperature: float = 1.0,
 ) -> DinoCaiTAttributeClassifier:
     return DinoCaiTAttributeClassifier(
         model_name=model_name,
@@ -620,8 +751,10 @@ def build_model(
         hidden_dims=hidden_dims,
         classifier_dropout=classifier_dropout,
         freeze_backbone=freeze_backbone,
-        project_dim=project_dim,
         dino_layer_index=dino_layer_index,
+        dino_layer_indices=dino_layer_indices,
+        layer_fusion_init=layer_fusion_init,
+        layer_fusion_temperature=layer_fusion_temperature,
     )
 
 
@@ -638,16 +771,17 @@ if __name__ == "__main__":
         hidden_dims=[512],
         classifier_dropout=0.2,
         freeze_backbone=True,
-        project_dim=0,
         dino_layer_index=-1,
+        dino_layer_indices=None,
+        layer_fusion_init="last",
+        layer_fusion_temperature=1.0,
     )
 
     print(model)
     print(f"model_name: {model.model_name}")
     print(f"feature_dim: {model.feature_dim}")
-    print(f"cait_dim: {model.cait_dim}")
-    print(f"project_dim: {model.project_dim}")
     print(f"dino_layer_index: {model.dino_layer_index}")
+    print(f"dino_layer_indices: {model.dino_layer_indices}")
     print(f"num_classes: {model.num_classes}")
     print(f"num_encoder_layers: {model.num_encoder_layers}")
     print(f"num_attention_heads: {model.num_attention_heads}")

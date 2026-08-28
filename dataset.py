@@ -19,6 +19,14 @@ ANNOTATION_PATH = DATA_DIR / "annotations.json"
 DEFAULT_MODEL_NAME = "facebook/dinov2-base"
 
 ATTRIBUTE_LABELS = {
+    "main_ic": [0, 1],
+    "backplane_slots": [0, 1],
+    "lcd_screen": [0, 1],
+    "power_components": [0, 1],
+    "io_channel_array": [0, 1],
+    "relay_array": [0, 1],
+    "communication_ports": [0, 1],
+    "heat_sink": [0, 1],
     "bend_angle": ["45_degree", "90_degree"],
     "surface_color": [
         "black",
@@ -29,6 +37,21 @@ ATTRIBUTE_LABELS = {
     ],
     "material_appearance": ["metal_like", "plastic_like"],
     "connection_type": ["inner", "outer", "inner_outer", "welded"],
+    "appearance_type": ["electronic_display", "mechanical_lever"],
+    "pole_configuration": ["1p_plus_n", "3p_plus_n"],
+    "reinforcement_ribs_visible": [0, 1],
+    "smart_module_visible": [0, 1],
+    "face_shield_visible": [0, 1],
+    "color": [
+        "red",
+        "yellow",
+        "blue",
+        "white",
+        "black",
+        "orange",
+        "green",
+    ],
+    "helmet_form": ["standard", "cold_weather"],
 }
 
 
